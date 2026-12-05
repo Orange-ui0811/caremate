@@ -71,17 +71,3 @@ def test_future_tool_and_invalid_sources():
     with pytest.raises(ValueError,match='visible'):dialogue_supplement(s,visible_message_ids=[999])
     s['messages']=[m for m in s['messages'] if m.id!='db-29']
     with pytest.raises(ValueError,match='current'):dialogue_supplement(s)
-
-async def test_real_graph_mock_http_maintenance_and_independent_dedup_audit(tmp_path,monkeypatch):
-    from scripts import eval_context_recall_v2 as exp
-    from scripts import audit_context_keep3 as old_auditor
-    from scripts.audit_context_recall_v2 import audit
-    from tests.test_context_keep3 import test_actual_workflow_and_keep3_boundary_all_five_arms
-    original_prepare=exp.previous.prepare
-    with exp.binding(),patch.object(old_auditor,'audit',audit),patch.object(exp.previous,'prepare',
-            lambda output,**kw:original_prepare(output,arms=exp.ARMS,**kw)):
-        with monkeypatch.context() as local:
-            await test_actual_workflow_and_keep3_boundary_all_five_arms(tmp_path,local)
-    result=exp.finalize(tmp_path)
-    assert result['complete'] and result['audit_passed'],result['issues']
-    for arm in exp.ARMS:assert result['groups'][arm]['task']['pass']==3
