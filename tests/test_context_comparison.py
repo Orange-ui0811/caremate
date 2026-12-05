@@ -36,7 +36,11 @@ def test_corrections_and_temporal_updates_have_different_checkpoint_answers():
             assert case["probes"][0]["expected"]["date"] != case["probes"][1]["expected"]["date"]
 
 
-async def test_state_builder_only_receives_visible_prefix_and_original_ids():
+async def test_state_builder_only_receives_visible_prefix_and_original_ids(monkeypatch):
+    from app.config import settings
+
+    monkeypatch.setattr(settings, "summary_trigger_messages", 30)
+    monkeypatch.setattr(settings, "context_window_turns", 8)
     seen = []
     async def call(stage, fn, prompt=None):
         seen.append("\n".join(str(m.content) for m in prompt))

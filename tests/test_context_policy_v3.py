@@ -123,6 +123,8 @@ async def test_auto_tool_arguments_validated_and_immutable_attempt_recovers(tmp_
 
 def test_all_regression_cases_fit_declared_candidate_prompt_budget():
     from scripts.eval_context_policy_v3 import OLD_DATA,READER_SYSTEM,ServicePlan
+    if not OLD_DATA.is_file():
+        pytest.skip("Requires the archived context benchmark dataset")
     dataset=json.loads(OLD_DATA.read_text(encoding='utf-8'))
     for case in dataset['cases']:
         for probe in case['probes']:

@@ -1,7 +1,11 @@
 import json
+
+import pytest
 from langchain_core.messages import AIMessage
 from scripts import eval_context_full_history_control as control
 from scripts import eval_context_policy_v3 as base
+
+pytestmark = pytest.mark.skipif(not base.OLD_DATA.is_file(), reason="Requires the archived context benchmark dataset")
 
 
 def test_full_history_control_budget_and_causal_prefix():

@@ -1,7 +1,8 @@
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StrictBool
 
 
 class AgentRequest(BaseModel):
+    multi_intent_enabled: StrictBool | None = None
     user_id: str = Field(min_length=1, description="用户标识")
     message: str = Field(min_length=1, description="用户本轮消息")
     conversation_id: int | None = Field(default=None, description="续接会话,首轮留空")
@@ -21,6 +22,7 @@ class ToolResultView(BaseModel):
 
 
 class AgentResponse(BaseModel):
+    task_plan: dict = Field(default_factory=dict)
     conversation_id: int
     answer: str
     tool_calls: list[ToolCallView]

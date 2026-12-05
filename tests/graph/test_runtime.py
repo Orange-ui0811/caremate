@@ -1,4 +1,5 @@
 import pytest
+from types import SimpleNamespace
 
 from app.graph import runtime
 
@@ -93,6 +94,9 @@ async def test_stream_turn_maps_events(monkeypatch, no_summary_task):
     from langchain_core.messages import AIMessage, ToolMessage
 
     class FakeGraph:
+        async def aget_state(self, config):
+            return SimpleNamespace(values={})
+
         async def astream(self, inp, config, stream_mode=None):
             # messages 模式:main_agent 的 token
             yield ("messages", (AIMessage("已"), {"langgraph_node": "main_agent"}))
@@ -141,6 +145,9 @@ async def test_stream_turn_dedups_actions_before_emitting(monkeypatch, no_summar
     monkeypatch.setattr(runtime.repository, "append_message", fake_append)
 
     class FakeGraph:
+        async def aget_state(self, config):
+            return SimpleNamespace(values={})
+
         async def astream(self, inp, config, stream_mode=None):
             # agent 在多个 ReAct 轮次重复提议 create_ticket
             yield ("updates", {"main_agent": {
@@ -168,6 +175,9 @@ async def test_stream_turn_emits_interrupt_event(monkeypatch, no_summary_task):
         def __init__(self, value): self.value = value
 
     class FakeGraph:
+        async def aget_state(self, config):
+            return SimpleNamespace(values={})
+
         async def astream(self, inp, config, stream_mode=None):
             yield ("updates", {"fetch_order": None})
             yield ("updates", {"__interrupt__": (Intr(
@@ -184,17 +194,23 @@ async def test_stream_turn_emits_interrupt_event(monkeypatch, no_summary_task):
 @pytest.mark.asyncio
 async def test_resume_turn_drives_command(monkeypatch, no_summary_task):
     from langgraph.types import Command
+    from types import SimpleNamespace
     seen = {}
 
     class FakeGraph:
+        async def aget_state(self, config):
+            return SimpleNamespace(values={"user_id": "u1", "conversation_id": 5, "current_message_id": 1},
+                tasks=[SimpleNamespace(interrupts=[SimpleNamespace(id="current", value={"type": "select_order"})])])
         async def ainvoke(self, inp, config):
             seen["is_command"] = isinstance(inp, Command)
             seen["resume"] = getattr(inp, "resume", None)
             return {"answer": "这一单可以退款", "messages": []}
 
-    async def fake_get(cid): return object()
+    async def fake_get(cid): return SimpleNamespace(user_id="u1")
+    async def fake_dialog(cid): return [SimpleNamespace(id=1, role="user")]
     monkeypatch.setattr(runtime.repository, "get_conversation", fake_get)
+    monkeypatch.setattr(runtime.repository, "list_dialog_messages", fake_dialog)
     monkeypatch.setattr(runtime, "get_graph", lambda: FakeGraph())
-    out = await runtime.resume_turn(5, "1001")
+    out = await runtime.resume_turn(5, "1001", user_id="u1", interrupt_id="current")
     assert seen["is_command"] and seen["resume"] == "1001"
     assert out["conversation_id"] == 5 and out["state"]["answer"] == "这一单可以退款"

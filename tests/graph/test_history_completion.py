@@ -25,7 +25,7 @@ async def test_fixed_reply_is_in_next_model_history(monkeypatch, outlet, stream_
         return 1
 
     async def get(cid):
-        return SimpleNamespace(summary="", summary_upto_msg_id=0)
+        return SimpleNamespace(user_id="test", summary="", summary_upto_msg_id=0)
 
     async def dialog(cid):
         return rows[:]

@@ -19,6 +19,8 @@ import json
 import logging
 import re
 
+from app.core.model_pool import model_call
+
 logger = logging.getLogger(__name__)
 
 MAX_CHARS = 130          # 一句到两句的量;再长就不是「读图」而是又一段正文
@@ -147,6 +149,7 @@ def tidy(text: str) -> str:
     return text if text.endswith(("。", ")", ")")) else text + "。"
 
 
+@model_call("dashboard_insight")
 async def generate(kind: str, payload, model=None) -> str | None:
     """生成一条读图小注;拿不到、太长、数字对不上,一律回 None 让页面用兜底句。"""
     what, decision = KINDS[kind]

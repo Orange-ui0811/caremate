@@ -55,10 +55,25 @@ async def chat(req: ChatRequest):
                 await asyncio.to_thread(store.finish_replay, replay_key, "REJECTED")
             raise HTTPException(409, "当前会话还有问题正在处理，请等待该轮结束后再发送")
 
+    try:
+        await runtime.ensure_no_pending_simple(req.conversation_id, req.user_id)
+    except (runtime.ResumeRejected, runtime.ConversationNotFound) as exc:
+        if req.conversation_id is not None:
+            await asyncio.to_thread(turn_store.release_turn, req.conversation_id, turn_owner)
+        if store:
+            await asyncio.to_thread(store.finish_replay, replay_key, "REJECTED")
+        if isinstance(exc, runtime.ConversationNotFound):raise HTTPException(404, "会话不存在")
+        raise HTTPException(409, detail={"code":"pending_task_card","message":str(exc)})
+
     async def event_stream() -> AsyncIterator[str]:
         try:
-            async for ev in runtime.stream_turn(req.user_id, req.message, req.conversation_id):
-                if ev["type"] == "tool":
+            options = {'multi_intent_enabled': req.multi_intent_enabled} if req.multi_intent_enabled is not None else {}
+            async for ev in runtime.stream_turn(req.user_id, req.message, req.conversation_id, **options):
+                if ev['type']=='task_start':
+                    yield _sse({'event':'task_start'})
+                elif ev["type"] == "task_event":
+                    yield _sse({"event": "task_event", **{k: v for k, v in ev.items() if k != "type"}})
+                elif ev["type"] == "tool":
                     yield _sse({"event": "tool", "name": ev["name"]})
                 elif ev["type"] == "activity":
                     yield _sse({"event": "activity", "kind": ev["kind"], "name": ev["name"]})
@@ -76,6 +91,10 @@ async def chat(req: ChatRequest):
                     yield _sse({"event": "done", "conversation_id": ev["conversation_id"]})
         except runtime.ConversationNotFound:
             for f in _sse_error("会话不存在"):
+                yield f
+            return
+        except runtime.ResumeRejected as exc:
+            for f in _sse_error(str(exc)):
                 yield f
             return
         except SQLAlchemyError:

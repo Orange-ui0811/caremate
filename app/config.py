@@ -1,7 +1,15 @@
+from typing import Literal
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class Settings(BaseSettings):
+    multi_intent_shared_agent_enabled: bool = False  # v4 queue over the original graph nodes.
+    multi_intent_completion_enabled: bool = False  # New v4 plans only; pending plans retain their contract.
+    multi_intent_simple_enabled: bool = False  # New v3 plans; existing checkpoints retain their executor.
+    multi_intent_subflows_enabled: bool = False  # Isolated P2 opt-in, leaves original workflow available.
+    multi_intent_context_v2_enabled: bool = False  # New turns only; old checkpoints keep their version.
+    multi_intent_enabled: bool = False  # 新任务图灰度开关；旧 checkpoint 节点保持可用
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
     # 必填,故意不给默认值。模型名是跟着账号走的,给一个默认值等于替学员猜:猜错不会在
@@ -29,6 +37,8 @@ class Settings(BaseSettings):
     model_pool_max_attempts: int = 2
     model_pool_turn_timeout: float = 60.0
     model_pool_replay_ttl: float = 86400.0
+    # 检索改写的整步预算，包含结构化解析重试；独立于调用池持久化的单请求期限。
+    query_rewrite_timeout: float = Field(default=12.0, gt=0, le=120)
     model_pool_fallback_base_url: str = ""
     model_pool_fallback_api_key: str = ""
     model_pool_fallback_model: str = ""
@@ -65,11 +75,25 @@ class Settings(BaseSettings):
     intent_small_model: str = ""      # 降级路小模型(种子,未接运行时)
     intent_mode: str = "accuracy"     # accuracy=只用大模型;cost=小模型判→低置信升级大模型(未实现)
     intent_conf_threshold: float = 0.6  # cost 模式升级阈值(种子)
-    # ch07 会话上下文管理(滑窗 + 异步摘要)
+    # 会话上下文：滚动摘要 + 滑窗 + 全可见历史原文回查。
     summary_trigger_messages: int = 30    # 距上次摘要新增满多少条触发后台任务
-    context_window_turns: int = 8         # 摘要后保留原文的最近轮数(需求 5-10 取中)
+    context_window_turns: int = 3         # 每次摘要完成后保留最近 3 轮原文；两次维护之间会增长
     context_window_max_tokens: int = 3000 # 滑窗 token 上限(trim_messages 兜底)
     summary_model: str = ""               # 摘要模型,空=回落 chat_model
+    context_legacy_recall_enabled: bool = True  # 本地 BM25 补充旧问答，沿用摘要和各节点原有输入
+    context_legacy_recall_mode: Literal["archived", "all_visible_neighbors"] = "all_visible_neighbors"
+    # legacy 是现行三组件方案；source 为另一个可选的结构化来源状态策略。
+    context_policy: Literal["legacy", "source"] = "legacy"
+    context_fresh_business_evidence: bool = False  # opt-in shared Workflow freshness, independent of memory policy
+    context_recovery_tools_enabled: bool = False  # 外部模型按需回读须明确授权后启用
+    context_state_budget: int = Field(default=9800, ge=256)
+    context_input_budget: int = Field(default=16000, ge=512)
+    context_output_budget: int = Field(default=8192, ge=128)
+    context_coref_budget: int = Field(default=4000, ge=256)
+    context_intent_budget: int = Field(default=1800, ge=256)
+    context_recall: Literal["off", "always", "conditional"] = "conditional"
+    context_summary_trigger_tokens: int = Field(default=12000, ge=512)
+    context_summary_target_tokens: int = Field(default=1000, ge=128)
     # ch08 工具系统(注册中心 + 执行引擎 + MCP 接入)
     mcp_logistics_url: str = "http://127.0.0.1:8101/mcp"    # 物流 MCP Server
     mcp_aftersales_url: str = "http://127.0.0.1:8102/mcp"   # 售后 MCP Server

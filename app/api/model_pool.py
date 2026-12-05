@@ -7,7 +7,7 @@ from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel
 
 from app.config import settings
-from app.core.model_pool import Policy, get_store, providers
+from app.core.model_pool import Policy, PURPOSE_LABELS, get_store, providers
 
 router = APIRouter(prefix="/api/model-pool", tags=["model-pool"])
 
@@ -26,6 +26,8 @@ async def runtime():
                                        **slots.get(provider.fingerprint, {})})
             row["channels"].append(channel)
     snapshot["slots"] = list(configured.values())
+    for call in snapshot["recent_calls"]:
+        call["purpose_label"] = PURPOSE_LABELS.get(call["purpose"], "历史调用，未记录环节")
     return {"enabled": settings.model_pool_enabled, "coordination": "single-host-multi-process",
             "policy": policy.model_dump(), "turn_timeout": settings.model_pool_turn_timeout,
             "replay_ttl": settings.model_pool_replay_ttl, **snapshot}

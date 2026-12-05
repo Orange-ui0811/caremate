@@ -13,6 +13,7 @@ from pydantic import BaseModel, Field
 from app.core import llm
 from app.core.llm import get_chat_model
 from app.core.prompts import FLYWHEEL_NORMALIZE_PROMPT
+from app.core.model_pool import model_call
 from app.db import repository
 
 logger = logging.getLogger(__name__)
@@ -28,6 +29,7 @@ def _chain():
     return FLYWHEEL_NORMALIZE_PROMPT | llm.structured(NormalizeResult)
 
 
+@model_call("question_normalization")
 async def normalize_and_match(raw_question: str, candidates: list[dict]) -> NormalizeResult:
     """一次模型调用输出 {normalized_question, matched_question_id, ai_suggested_answer}。"""
     cand_text = "\n".join(

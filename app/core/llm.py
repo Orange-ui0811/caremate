@@ -1,5 +1,6 @@
 import logging
 from contextvars import ContextVar
+from urllib.parse import urlsplit
 
 from langchain_core.exceptions import OutputParserException
 from langchain_openai import ChatOpenAI
@@ -40,6 +41,13 @@ class _CumulativeUsageChatOpenAI(ChatOpenAI):
     """
 
     _prev_usage: ContextVar = PrivateAttr(default_factory=lambda: ContextVar("stream_usage", default=None))
+
+    def _get_request_payload(self, *args, **kwargs):
+        payload = super()._get_request_payload(*args, **kwargs)
+        from app.core.context_runtime import enabled, check_payload
+        if enabled():
+            check_payload(payload)
+        return payload
 
     def _stream(self, *args, **kwargs):
         token = self._prev_usage.set({})
@@ -93,23 +101,31 @@ def get_chat_model(streaming: bool = False, model: str | None = None,
         streaming=streaming,
         stream_usage=True,
         temperature=0.3 if temperature is None else temperature,
+        **({"max_tokens": settings.context_output_budget} if settings.context_policy == "source" else {}),
         **transport,
         **({"default_headers": {"X-Failover-Enabled": str(settings.chat_failover_enabled).lower()}}
            if settings.chat_failover_enabled is not None else {}),
-        **_thinking_kwargs(),
+        **_thinking_kwargs(model=model),
     )
 
 
-def _thinking_kwargs() -> dict:
+def _thinking_kwargs(*, model: str | None = None) -> dict:
     """把三项思考链配置拼成 ChatOpenAI 的参数。留空的不传,交给上游默认。
 
-    thinking 和 reasoning_split 不是 OpenAI 协议里的标准字段,得走 extra_body;
-    reasoning_effort 是标准字段,ChatOpenAI 直接认。上游不认的参数会被静默忽略
-    (实测 MiniMax-M2.x 收到 thinking.type 不报错、也不生效),所以这里不按 provider 分叉。"""
+    thinking 和 reasoning_split 经 extra_body 传递。Gitee/MoArk 的 DeepSeek V4
+    使用 chat_template_kwargs.thinking；其余通道保留原有 thinking.type 协议。
+    留空仍不传，显式 model 覆盖也参与协议选择。"""
     kwargs: dict = {}
     extra: dict = {}
     if settings.chat_thinking:
-        extra["thinking"] = {"type": settings.chat_thinking}
+        host = urlsplit(settings.chat_base_url).hostname
+        name = (model or settings.chat_model).lower()
+        mode = settings.chat_thinking.strip().lower()
+        if (host in {"ai.gitee.com", "api.moark.com"} and "deepseek-v4" in name
+                and mode in {"disabled", "enabled", "adaptive"}):
+            extra["chat_template_kwargs"] = {"thinking": mode != "disabled"}
+        else:
+            extra["thinking"] = {"type": settings.chat_thinking}
     if settings.chat_reasoning_split:
         # 只认字面量 "true" 会把填 1 / yes / on 的人坑了:那几种写法本意是开,却会被转成
         # False 显式发出去,等于亲手关掉这项兜底。填 false / 0 才是真的要关。
@@ -194,6 +210,9 @@ def structured(schema, *, model: str | None = None, streaming: bool = True,
             try:
                 r = fc.invoke(x)
             except Exception as e:
+                from app.core.context_runtime import ContextInputLimit
+                if isinstance(e, ContextInputLimit):
+                    raise
                 _log(attempt, type(e).__name__)
                 if attempt == 2 or (settings.model_pool_enabled and not isinstance(e, (ValueError, OutputParserException))):
                     raise
@@ -208,6 +227,9 @@ def structured(schema, *, model: str | None = None, streaming: bool = True,
             try:
                 r = await fc.ainvoke(x)
             except Exception as e:
+                from app.core.context_runtime import ContextInputLimit
+                if isinstance(e, ContextInputLimit):
+                    raise
                 _log(attempt, type(e).__name__)
                 if attempt == 2 or (settings.model_pool_enabled and not isinstance(e, (ValueError, OutputParserException))):
                     raise

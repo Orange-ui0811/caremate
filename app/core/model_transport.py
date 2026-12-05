@@ -11,6 +11,7 @@ import threading
 import time
 import uuid
 import weakref
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -37,6 +38,14 @@ def outbound(request, provider, channel, body, policy, remaining):
     for key in ("host", "content-length", "authorization"):
         headers.pop(key, None)
     headers["authorization"] = "Bearer " + provider.api_key
+    if urlsplit(provider.base_url).hostname == "api.deepseek.com":
+        # A Gitee request may fail over to the official API. Translate its
+        # template option instead of carrying provider-specific fields across.
+        template = payload.pop("chat_template_kwargs", {})
+        if "thinking" in template:
+            payload["thinking"] = {"type": "enabled" if template["thinking"] else "disabled"}
+        payload.pop("reasoning_split", None)
+        headers = {k:v for k,v in headers.items() if k.lower() != "x-failover-enabled"}
     # A configured fallback is explicit; vendor-side invisible model routing stays off.
     endpoint = {"chat": "chat/completions", "embed": "embeddings", "rerank": "rerank"}[channel]
     extensions = dict(request.extensions)
@@ -50,13 +59,43 @@ def transient(status):
     return status in {401, 403, 408, 429, 500, 502, 503, 504}
 
 
-def mark_failure(store, provider, response):
-    if response.status_code in {401, 403}:
+def mark_failure(store, provider, response, channel, model):
+    try:
+        error = response.json().get("error") or {}
+        code = str(error.get("code") or error.get("type") or "") if isinstance(error, dict) else ""
+    except (ValueError, AttributeError):
+        code = ""
+    if code == "channel_auth_failed":
+        store.mark_channel(provider, channel, model)
+    elif response.status_code == 401 or code in {"invalid_api_key", "invalid_token", "token_expired"}:
         store.mark(provider.fingerprint, invalid=True)
+    elif response.status_code == 403:
+        store.mark(provider.fingerprint, cooldown=1)
     elif response.status_code == 429:
         store.mark(provider.fingerprint, cooldown=retry_after(response))
     elif response.status_code >= 500:
         store.mark(provider.fingerprint, cooldown=.5)
+
+
+def stream_completion(tail, chunk):
+    """Some providers close at a terminal choice without sending [DONE]."""
+    lines = (tail + chunk).split(b"\n")
+    remaining = lines.pop()
+    complete = False
+    for line in lines:
+        if not line.startswith(b"data:"):
+            continue
+        data = line[5:].strip()
+        if data == b"[DONE]":
+            complete = True
+            continue
+        try:
+            value = json.loads(data)
+            complete = complete or any(c.get("finish_reason") in {"stop", "tool_calls", "length", "content_filter"}
+                                       for c in value.get("choices", []))
+        except (ValueError, AttributeError, TypeError):
+            pass
+    return remaining, complete
 
 
 class AsyncBody(httpx.AsyncByteStream):
@@ -64,6 +103,7 @@ class AsyncBody(httpx.AsyncByteStream):
         self.response, self.store, self.token, self.deadline = response, store, token, deadline
         self.closed = False
         self.completed, self.tail = False, b"\n"
+        self.decoder = response._get_content_decoder()
 
     async def finish(self, outcome):
         if self.closed:
@@ -80,8 +120,8 @@ class AsyncBody(httpx.AsyncByteStream):
         try:
             async with asyncio.timeout(max(.001, self.deadline - time.monotonic())):
                 async for chunk in self.response.stream:
-                    self.completed = self.completed or b"\ndata: [DONE]" in self.tail + chunk
-                    self.tail = (self.tail + chunk)[-32:]
+                    self.tail, terminal = stream_completion(self.tail, self.decoder.decode(chunk))
+                    self.completed = self.completed or terminal
                     yield chunk
         except (TimeoutError, httpx.TimeoutException):
             await self.finish("TIMEOUT")
@@ -151,14 +191,28 @@ class AsyncPoolTransport(httpx.AsyncBaseTransport):
                 await asyncio.shield(asyncio.to_thread(store.finish, token, outcome))
                 if (isinstance(exc, (httpx.TransportError, TimeoutError)) and attempt < policy.max_attempts
                         and time.monotonic() + .1 < deadline):
+                    backups = [p for p in choices if p.fallback]
+                    if backups:
+                        choices = backups
                     continue
                 raise
             if transient(response.status_code):
-                await asyncio.to_thread(mark_failure, store, spec, response)
+                try:
+                    await response.aread()
+                except BaseException:
+                    await response.aclose()
+                    await asyncio.shield(asyncio.to_thread(store.finish, token, "FAILED", response.status_code))
+                    raise
+                await asyncio.to_thread(mark_failure, store, spec, response, self.channel, model)
                 if attempt < policy.max_attempts and time.monotonic() + .1 < deadline:
                     await response.aclose()
                     await asyncio.to_thread(store.finish, token, "RETRY", response.status_code)
+                    backups = [p for p in choices if p.fallback]
+                    if backups:
+                        choices = backups
                     continue
+                await asyncio.to_thread(store.finish, token, "FAILED", response.status_code)
+                return response  # Preserve the already-read error body for the SDK.
             return httpx.Response(response.status_code, headers=response.headers,
                                   stream=AsyncBody(response, store, token, deadline), extensions=response.extensions)
 
@@ -171,6 +225,7 @@ class SyncBody(httpx.SyncByteStream):
         self.response, self.store, self.token, self.deadline = response, store, token, deadline
         self.closed = False
         self.completed, self.tail = False, b"\n"
+        self.decoder = response._get_content_decoder()
 
     def finish(self, outcome):
         if not self.closed:
@@ -187,8 +242,8 @@ class SyncBody(httpx.SyncByteStream):
             for chunk in self.response.stream:
                 if time.monotonic() >= self.deadline:
                     raise httpx.ReadTimeout("模型调用超过时间预算")
-                self.completed = self.completed or b"\ndata: [DONE]" in self.tail + chunk
-                self.tail = (self.tail + chunk)[-32:]
+                self.tail, terminal = stream_completion(self.tail, self.decoder.decode(chunk))
+                self.completed = self.completed or terminal
                 yield chunk
         except httpx.TimeoutException:
             self.finish("TIMEOUT")
@@ -237,14 +292,28 @@ class SyncPoolTransport(httpx.BaseTransport):
             except BaseException as exc:
                 store.finish(token, "TIMEOUT" if isinstance(exc, httpx.TimeoutException) else "FAILED")
                 if isinstance(exc, httpx.TransportError) and attempt < policy.max_attempts and time.monotonic() < deadline:
+                    backups = [p for p in choices if p.fallback]
+                    if backups:
+                        choices = backups
                     continue
                 raise
             if transient(response.status_code):
-                mark_failure(store, spec, response)
+                try:
+                    response.read()
+                except BaseException:
+                    response.close()
+                    store.finish(token, "FAILED", response.status_code)
+                    raise
+                mark_failure(store, spec, response, self.channel, model)
                 if attempt < policy.max_attempts and time.monotonic() < deadline:
                     response.close()
                     store.finish(token, "RETRY", response.status_code)
+                    backups = [p for p in choices if p.fallback]
+                    if backups:
+                        choices = backups
                     continue
+                store.finish(token, "FAILED", response.status_code)
+                return response
             return httpx.Response(response.status_code, headers=response.headers,
                                   stream=SyncBody(response, store, token, deadline), extensions=response.extensions)
 

@@ -5,6 +5,7 @@ from langchain_core.runnables import Runnable
 
 from app.core.llm import get_chat_model
 from app.core.prompts import EXTRACT_PROMPT
+from app.core.model_pool import model_call
 from app.schemas.extract import AfterSalesTicket, ExtractRequest
 
 logger = logging.getLogger(__name__)
@@ -17,6 +18,7 @@ def get_extractor() -> Runnable:
 
 
 @router.post("/api/extract", response_model=AfterSalesTicket)
+@model_call("ticket_extraction")
 async def extract(
     req: ExtractRequest, extractor: Runnable = Depends(get_extractor)
 ) -> AfterSalesTicket:

@@ -2,6 +2,7 @@
 管道:查工具 → JSON Schema 校验 → 权限门 → 执行(超时/重试)→ 分诊 → 格式化 + 审计。
 坏消息如实回灌模型;审计写失败只 log,绝不反拦工具执行。"""
 import asyncio
+import hashlib
 import json
 import logging
 import time
@@ -32,6 +33,8 @@ class ToolRun:
     status: str               # 成功 / 失败 / 超时 / 校验拦下 / 权限拒绝
     retry_count: int = 0
     duration_ms: int = 0
+    receipt_ref: str | None = None
+    receipt_persisted: bool = False
 
 
 def validate_args(spec: ToolSpec, args: dict) -> str | None:
@@ -74,6 +77,29 @@ def _format_content(spec: ToolSpec, result) -> str:
     return json.dumps(result, ensure_ascii=False, default=str)
 
 
+def _receipt_preview(content: str, receipt: dict, status: str) -> str:
+    """Only replace a large result after durable storage. Omitted fields stay readable."""
+    from app.core.context_policy import estimate
+    if estimate(content) <= 2000:
+        return content
+    try:
+        value = json.loads(content)
+    except (ValueError, TypeError):
+        value = None
+    fields = {}
+    if isinstance(value, dict):
+        for key in ("order_id", "tracking_no", "status", "last_event", "sku", "care", "error"):
+            if key in value and estimate(json.dumps({key: value[key]}, ensure_ascii=False)) <= 1200:
+                candidate = {**fields, key: value[key]}
+                if estimate(json.dumps(candidate, ensure_ascii=False)) <= 1400:
+                    fields = candidate
+    return json.dumps({"_context_receipt": receipt["receipt_id"],
+        "_result_hash": receipt["result_hash"], "observed_at": receipt["observed_at"],
+        "tool_execution_status": status, "partial": True, "fields": fields,
+        "note": "完整工具回执已存档。缺失字段不代表不存在；作答或操作需要时按回执编号读取必要页。"},
+        ensure_ascii=False)
+
+
 async def _audit(conversation_id, tool_call_id, name, spec: ToolSpec | None, args,
                  result_summary, status, error_message, retry_count, duration_ms) -> None:
     # ch08 验收可观测(照 ch07 model_ctx 惯例):每次工具调用一行 tool_run,来源/Server/结局
@@ -101,6 +127,8 @@ async def _audit(conversation_id, tool_call_id, name, spec: ToolSpec | None, arg
 async def execute_tool_call(
     tool_call: dict, conversation_id: int, specs: dict[str, ToolSpec],
     *, confirmed: bool = False, deny_note: str | None = None, user_id: str = "",
+    message_watermark: int | None = None,
+    operation_id: str | None = None,
 ) -> ToolRun:
     """统一入口(never-raises 契约):无论校验拦下、权限拒绝还是真故障,一律回 ToolRun,
     坏消息包成 ToolMessage 回灌模型。confirmed 是写操作确认令牌,只能由 agent_tools 在
@@ -117,13 +145,35 @@ async def execute_tool_call(
                                                 name=name or "unknown",
                                                 status="success" if ok else "error"))
 
+    async def _persist(run: ToolRun, raw_result=None) -> ToolRun:
+        if getattr(settings, "context_policy", "legacy") != "source":
+            return run
+        if name in {"read_conversation_source", "search_conversation_history", "read_tool_receipt"}:
+            # These already reference immutable originals; archiving each page creates recursive receipts.
+            return run
+        try:
+            from app.db import context_repository
+            receipt = await context_repository.record_receipt(
+                conversation_id, user_id, tool_call_id=tc_id, tool_name=name or "unknown",
+                arguments=args, raw_result=raw_result,
+                formatted_result=run.tool_message.content, status=run.status,
+                message_watermark=message_watermark)
+            run.receipt_ref = receipt["receipt_id"]
+            run.receipt_persisted = True
+            if run.ok and getattr(settings, "context_recovery_tools_enabled", False):
+                run.tool_message.content = _receipt_preview(run.tool_message.content, receipt, run.status)
+        except Exception:
+            # A receipt outage must not re-execute a successful write or invent a reference.
+            logger.exception("完整工具回执未保存,保留本轮原结果 tool=%s", name)
+        return run
+
     spec = specs.get(name)
     # ① 查工具
     if spec is None:
         run = _run(False, f"工具执行失败:未知工具 {name}", "失败")
         await _audit(conversation_id, tc_id, name or "unknown", None, args, None,
                      "失败", f"未知工具 {name}", 0, run.duration_ms)
-        return run
+        return await _persist(run)
 
     # ② JSON Schema 校验:拦下不抛异常,错误说明回灌模型(让它追问用户或重组调用)。
     # 校验器本身也可能炸——MCP 工具的 schema 是外部 Server 给的、不可信(坏类型名/不可解析 $ref),
@@ -135,12 +185,12 @@ async def execute_tool_call(
         run = _run(False, f"工具暂时不可用:参数定义异常({type(e).__name__}),请如实告知用户。", "失败")
         await _audit(conversation_id, tc_id, name, spec, args, None, "失败",
                      f"schema 异常 {type(e).__name__}: {e}"[:500], 0, run.duration_ms)
-        return run
+        return await _persist(run)
     if verr is not None:
         run = _run(False, f"参数校验未通过:{verr}。请修正参数重新调用;缺少的信息请先向用户追问,不要编造。",
                    "校验拦下")
         await _audit(conversation_id, tc_id, name, spec, args, None, "校验拦下", verr, 0, run.duration_ms)
-        return run
+        return await _persist(run)
 
     # ③ 权限门:写操作必须带确认令牌(interrupt 确认后由 agent_tools 传入),模型绕不过
     if spec.permission == "write" and not confirmed:
@@ -148,7 +198,7 @@ async def execute_tool_call(
         run = _run(False, f"{name} 未执行:{note}", "权限拒绝")
         await _audit(conversation_id, tc_id, name, spec, args, None, "权限拒绝",
                      note[:500], 0, run.duration_ms)
-        return run
+        return await _persist(run)
 
     # ④ 执行:超时 + 暂时性故障重试(写操作恒不重试——超时未必没执行,重复执行比失败更糟;
     # spec.max_retries 可按工具覆盖,如 query_faq RAG 管线超时多为上游慢而非抖动,重试纯烧时间)
@@ -166,12 +216,22 @@ async def execute_tool_call(
     attempt = 0
     while True:
         try:
-            result = await asyncio.wait_for(spec.tool.ainvoke(args), timeout=tool_timeout)
+            from app.db.workflow import operation_context
+            operation_key = hashlib.sha256((f'c{conversation_id}:{operation_id}' if operation_id and spec.permission=='write'
+                                           else f"c{conversation_id}:m{message_watermark}:tool:{tc_id}").encode()).hexdigest()
+            operation_token = operation_context.set((user_id, "tool:" + operation_key))
+            try:
+                result = await asyncio.wait_for(spec.tool.ainvoke(args), timeout=tool_timeout)
+            finally:
+                operation_context.reset(operation_token)
+            # Preserve the received JSON value before format_result can mutate its dict.
+            raw_result = (json.loads(json.dumps(result, ensure_ascii=False, default=str))
+                          if getattr(settings, "context_policy", "legacy") == "source" else None)
             content = _format_content(spec, result)
             run = _run(True, content, "成功", attempt)
             await _audit(conversation_id, tc_id, name, spec, args, _summarize(content),
                          "成功", None, attempt, run.duration_ms)
-            return run
+            return await _persist(run, raw_result)
         except _TRANSIENT as e:
             if attempt < retries:
                 attempt += 1
@@ -186,11 +246,11 @@ async def execute_tool_call(
                               "请稍后再试或如实告知用户。", status, attempt)
             await _audit(conversation_id, tc_id, name, spec, args, None, status,
                          type(e).__name__, attempt, run.duration_ms)
-            return run
+            return await _persist(run)
         except Exception as e:  # noqa: BLE001 业务/未知异常(含 ToolException):不重试,如实回灌
             logger.exception("工具执行失败 name=%s", name)
             run = _run(False, f"工具暂时不可用:{type(e).__name__}。请如实告知用户,不要编造结果。",
                        "失败", attempt)
             await _audit(conversation_id, tc_id, name, spec, args, None, "失败",
                          f"{type(e).__name__}: {e}"[:500], attempt, run.duration_ms)
-            return run
+            return await _persist(run)

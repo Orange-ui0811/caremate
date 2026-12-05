@@ -61,7 +61,11 @@
         }
       });
       rows('calls', data.recent_calls, (tr, call) => {
-        cell(tr, call.request_id); cell(tr, (name[call.channel] || call.channel) + (call.priority === 'background' ? ' · 后台' : ''));
+        cell(tr, call.request_id);
+        const purpose = cell(tr, call.purpose_label || '历史调用，未记录环节');
+        const detail = document.createElement('div'); detail.className = 'pool-call-detail';
+        detail.textContent = `${name[call.channel] || call.channel} · ${call.priority === 'background' ? '后台' : '前台'}`;
+        purpose.append(detail);
         cell(tr, call.model); cell(tr, call.resource); cell(tr, call.attempt);
         cell(tr, `${(call.queue_ms/1000).toFixed(2)}s / ${((call.finished || Date.now()/1000)-call.started).toFixed(2)}s`);
         cell(tr, call.outcome + (call.http_status ? ' · ' + call.http_status : ''));

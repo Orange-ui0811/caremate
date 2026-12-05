@@ -98,7 +98,7 @@ async def test_delete_conversation_retains_business_records_and_blocks_resume(db
     with pytest.raises(runtime.ConversationNotFound):
         await runtime._ensure_conversation("owner", cid)
     with pytest.raises(runtime.ConversationNotFound):
-        await runtime.resume_turn(cid, True)
+        await runtime.resume_turn(cid, True, user_id="owner", interrupt_id="deleted")
     async with db_session_factory() as s:
         assert (await s.get(Conversation, cid)).deleted_at is not None
         assert (await s.get(Ticket, ticket_no)).status == "待处理"

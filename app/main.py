@@ -50,9 +50,25 @@ _STATIC_DIR = Path(__file__).parent / "static"
 async def lifespan(app: FastAPI):
     """启动预热 Milvus:加载集合并轮询直到可检索,避免首个用户请求撞上 Standalone 的加载竞态
     (集合 load 在后台异步完成,未就绪时检索会静默返回空)。预热失败不阻塞启动。"""
+    from app.config import settings
+    logger.info(
+        "context_config policy=%s summary_trigger_messages=%s keep_turns=%s "
+        "window_max_tokens=%s recall_enabled=%s recall_mode=%s",
+        settings.context_policy, settings.summary_trigger_messages,
+        settings.context_window_turns, settings.context_window_max_tokens,
+        settings.context_legacy_recall_enabled, settings.context_legacy_recall_mode,
+    )
     from app.db.migrations import ensure_conversation_deletion_column, ensure_message_activities_column
     await ensure_conversation_deletion_column()
     await ensure_message_activities_column()
+    # Both paths are available locally; a browser can opt into multi-intent later.
+    from app.db.workflow import ensure_tables, hide_legacy_summaries
+    await ensure_tables()
+    await hide_legacy_summaries()
+    from app.core.context_runtime import enabled
+    if enabled():
+        from app.db.context_repository import ensure_context_tables
+        await ensure_context_tables()
     try:
         from app.core import retrieval
         for _ in range(15):

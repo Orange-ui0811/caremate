@@ -7,7 +7,7 @@
   <link rel="icon" type="image/svg+xml" href="/static/brand.svg" />
 
   <link rel="stylesheet" href="/static/apple-theme.css?v=apple-1" />
-  <link rel="stylesheet" href="/static/chat.css?v=activity-1" />
+  <link rel="stylesheet" href="/static/chat.css?v=workflow-mode-1" />
 </head>
 <body class="mh-chat">
   <a class="skip-link" href="#chat-main">跳到聊天区域</a>
@@ -32,6 +32,9 @@
         <span class="status"><span class="dot-online"></span>在线为你服务</span>
       </div>
       <div class="spacer"></div>
+      <button id="workflow-toggle" type="button" role="switch" aria-checked="false" aria-label="多意图模式" title="开启为多意图，关闭为单意图；切换将开启新对话">
+        <span id="workflow-label">多意图：关</span><span class="workflow-track" aria-hidden="true"></span>
+      </button>
       <button id="new-chat" type="button">＋ 新对话</button>
     </header>
 
@@ -118,6 +121,7 @@
   <script>
     const SESSION_KEY = "mewhelp_session_id";      // 稳定用户标识,作 user_id
     const CONV_KEY = "mewhelp_conversation_id";     // 当前会话 id,由后端 done 帧回传
+    const MODE_KEY = "caremate_multi_intent_mode";
     const SUGGESTIONS = ["退换货政策是怎样的?", "怎么查我的物流进度?", "猫粮怎么选?", "会员有什么权益?"];
     const CAT_SVG = '<svg viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 13V5l7 5h6l7-5v8c2 2 3 5 2 8-1 5-6 8-12 8S5 26 4 21c-1-3 0-6 2-8Z"/><path d="M10 17h.01M22 17h.01M14 21l2 2 2-2M16 23v2M7 22l-4-1M25 22l4-1"/></svg>';
     // 点赞/点踩大拇指(矢量填充,fill=currentColor:平时 ink、点亮时随按钮变白)
@@ -129,6 +133,17 @@
     const inputEl = document.getElementById("input");
     const sendBtn = document.getElementById("send");
     const newChatBtn = document.getElementById("new-chat");
+    const workflowToggle = document.getElementById("workflow-toggle");
+    let multiIntentEnabled = localStorage.getItem(MODE_KEY) === "multi";
+    let modeReady = true;
+
+    function setWorkflowMode(enabled) {
+      multiIntentEnabled = enabled;
+      localStorage.setItem(MODE_KEY, enabled ? "multi" : "single");
+      workflowToggle.setAttribute("aria-checked", String(enabled));
+      document.getElementById("workflow-label").textContent = enabled ? "多意图：开" : "多意图：关";
+    }
+    setWorkflowMode(multiIntentEnabled);
 
     for (const el of document.querySelectorAll("[data-cat]")) el.innerHTML = CAT_SVG;
 
@@ -208,9 +223,10 @@
     }
 
     function setBusy(busy) {
-      sendBtn.disabled = busy;
-      inputEl.disabled = busy;
+      sendBtn.disabled = busy || !modeReady;
+      inputEl.disabled = busy || !modeReady;
       newChatBtn.disabled = busy;
+      workflowToggle.disabled = busy;
       for (const button of document.querySelectorAll(".conv-item, .conv-delete")) button.disabled = busy;
       if (!busy) inputEl.focus();
     }
@@ -438,10 +454,12 @@
           btn.textContent = "建工单";
           // 点「建工单」不再直接建单,而是弹出工单表单让用户选类别+填描述再提交
           btn.addEventListener("click", () => openTicketModal(btn));
+          if (a.resume) btn.queueResume = a.resume;
         } else if (a.type === "refund_form") {
           btn.textContent = "提交退款工单";
           // ch06:能退时 Agent 调 submit_refund 被拦成此动作,点开退款表单(订单号只读+原因下拉)
           btn.addEventListener("click", () => openRefundModal(btn, a.draft || {}));
+          if (a.resume) btn.queueResume = a.resume;
         }
         bar.appendChild(btn);
       }
@@ -456,9 +474,20 @@
     const ticketSubmit = document.getElementById("ticketSubmit");
     const ticketCancel = document.getElementById("ticketCancel");
     let ticketTriggerBtn = null;  // 记住是哪个「建工单」按钮触发的,成功后置灰它
+    let ticketConversationId = null;
+    const formRequestIds = new WeakMap();
+    function formRequestId(button, args) {
+      if (button?.queueResume) return button.queueResume.request_id;
+      let keys = formRequestIds.get(button);
+      if (!keys) { keys = new Map(); formRequestIds.set(button, keys); }
+      const key = JSON.stringify(args);
+      if (!keys.has(key)) keys.set(key, crypto.randomUUID());
+      return keys.get(key);
+    }
 
     function openTicketModal(triggerBtn) {
       ticketTriggerBtn = triggerBtn;
+      ticketConversationId = getConversationId();
       ticketType.value = "";          // 不预选,强制用户选
       ticketDesc.value = "";          // 留空,用户自己写
       ticketErr.textContent = "";
@@ -491,19 +520,22 @@
         const resp = await fetch("/api/actions/create-ticket", {
           method: "POST", headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
-            conversation_id: getConversationId(),
+            user_id: getUserId(), conversation_id: ticketConversationId,
+            request_id: formRequestId(ticketTriggerBtn, [ticketConversationId, desc, type]),
             description: desc,
             ticket_type: type,
           }),
         });
         const data = await resp.json();
         if (resp.ok) {
+          const continuation = ticketTriggerBtn?.queueResume;
           if (ticketTriggerBtn) ticketTriggerBtn.disabled = true;  // 建成后该气泡的按钮置灰
           closeTicketModal();
           addRow("bot").textContent = "工单已创建:" + data.ticket_no;
           messagesEl.scrollTop = messagesEl.scrollHeight;
+          if (continuation) await resumeTaskCard(bubbleForCard(continuation), {...continuation, confirmed: true});
         } else {
-          ticketErr.textContent = "工单创建失败,请稍后重试";
+          ticketErr.textContent = typeof data.detail === "string" ? data.detail : "工单创建失败,请稍后重试";
           ticketSubmit.disabled = false;
           ticketSubmit.textContent = "提交工单";
         }
@@ -522,9 +554,11 @@
     const refundSubmit = document.getElementById("refundSubmit");
     const refundCancel = document.getElementById("refundCancel");
     let refundTriggerBtn = null;
+    let refundConversationId = null;
 
     function openRefundModal(triggerBtn, draft) {
       refundTriggerBtn = triggerBtn;
+      refundConversationId = getConversationId();
       refundOrder.value = (draft && draft.order_id) || "";
       refundReason.value = "";
       refundErr.textContent = "";
@@ -547,17 +581,20 @@
       try {
         const resp = await fetch("/api/actions/create-refund", {
           method: "POST", headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ conversation_id: getConversationId(),
+          body: JSON.stringify({ user_id: getUserId(), conversation_id: refundConversationId,
+            request_id: formRequestId(refundTriggerBtn, [refundConversationId, refundOrder.value, reason]),
             order_id: refundOrder.value, reason }),
         });
         const data = await resp.json();
         if (resp.ok) {
+          const continuation = refundTriggerBtn?.queueResume;
           if (refundTriggerBtn) refundTriggerBtn.disabled = true;
           closeRefundModal();
           addRow("bot").textContent = "退款申请已提交:" + data.ticket_no;
           messagesEl.scrollTop = messagesEl.scrollHeight;
+          if (continuation) await resumeTaskCard(bubbleForCard(continuation), {...continuation, confirmed: true});
         } else {
-          refundErr.textContent = "退款提交失败,请稍后重试";
+          refundErr.textContent = typeof data.detail === "string" ? data.detail : "退款提交失败,请稍后重试";
           refundSubmit.disabled = false;
           refundSubmit.textContent = "提交退款";
         }
@@ -571,10 +608,10 @@
     // ---------- ch06:订单选择器卡片(interrupt 缺订单号 → 聊天流点选 → resume 续跑)----------
     // onPick 决定点完卡片干什么:ch06 是 resume 把图续跑下去;ch08 归属校验拒绝之后
     // 没有待续跑的图,点了就当用户重新问一句(见 pickThenAsk)。卡片长相只此一份。
-    function renderOrderCards(bubble, orders, onPick) {
+    function renderOrderCards(bubble, orders, onPick, selectionPrompt) {
       const intro = document.createElement("div");
       intro.className = "bubble-text";
-      intro.textContent = orders.length ? "请选择您要处理的订单:" : "没有查到可选订单,请直接提供订单号。";
+      intro.textContent = selectionPrompt || (orders.length ? "请选择您要处理的订单:" : "没有查到可选订单,请直接提供订单号。");
       bubble.appendChild(intro);
       const wrap = document.createElement("div");
       wrap.className = "order-cards";
@@ -598,18 +635,19 @@
     }
 
     // ch06:点完续跑图(有 interrupt 挂着)
-    async function pickThenResume(o) {
+    async function pickThenResume(o, resumeContext) {
       addRow("user").textContent = "选择订单 " + o.order_id;
       const nb = addRow("bot");
       setBusy(true);
       try {
         await streamInto(nb, () => fetch("/api/actions/resume", {
           method: "POST", headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ conversation_id: getConversationId(), order_id: o.order_id }),
+          body: JSON.stringify({ user_id: getUserId(), conversation_id: resumeContext.conversation_id,
+            interrupt_id: resumeContext.interrupt_id, order_id: o.order_id }),
         }));
       } catch (e) {
         nb.className = "bubble error";
-        nb.textContent = "续跑失败,请稍后重试";
+        nb.textContent = e.message || "续跑失败,请稍后重试";
       } finally {
         setBusy(false);
       }
@@ -621,7 +659,7 @@
     }
 
     // ---------- ch08:工单预览确认卡(interrupt confirm_ticket → 确认提交/取消 → resume 续跑)----------
-    function renderTicketConfirm(bubble, preview) {
+    function renderTicketConfirm(bubble, preview, resumeContext) {
       const intro = document.createElement("div");
       intro.className = "bubble-text";
       intro.textContent = "请确认工单信息:";
@@ -648,11 +686,12 @@
           try {
             await streamInto(nb, () => fetch("/api/actions/resume", {
               method: "POST", headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ conversation_id: getConversationId(), confirmed }),
+              body: JSON.stringify({ user_id: getUserId(), conversation_id: resumeContext.conversation_id,
+                interrupt_id: resumeContext.interrupt_id, confirmed }),
             }));
           } catch (e) {
             nb.className = "bubble error";
-            nb.textContent = "续跑失败,请稍后重试";
+            nb.textContent = e.message || "续跑失败,请稍后重试";
           } finally {
             setBusy(false);
           }
@@ -668,6 +707,10 @@
 
     // 读一条 SSE 流,按帧分发到 on.{delta,tool,citations,actions,interrupt};done 存 conversation_id;event: error 抛错
     async function readSSEStream(resp, on) {
+      if (!resp.ok) {
+        const error = await resp.json().catch(() => ({}));
+        throw new Error(typeof error.detail === "string" ? error.detail : "请求未能继续，请重新确认当前操作");
+      }
       if (!resp.ok || !resp.body) throw new Error("bad response");
       const reader = resp.body.getReader();
       const decoder = new TextDecoder();
@@ -685,7 +728,9 @@
           const payload = line.slice(6);
           if (payload === "[DONE]") return;
           const data = JSON.parse(payload);
-          if (data.event === "tool") on.tool && on.tool(data.name);
+          if (data.event === 'task_start') on.task_start && on.task_start(data);
+          else if (data.event === "task_event") on.task_event && on.task_event(data);
+          else if (data.event === "tool") on.tool && on.tool(data.name);
           else if (data.event === "activity") on.activity && on.activity(data);
           else if (data.event === "citations") on.citations && on.citations(data.items || []);
           else if (data.event === "interrupt") {
@@ -716,12 +761,128 @@
       badgesEl.appendChild(badge);
     }
 
+    function bubbleForCard(data) {
+      return [...messagesEl.querySelectorAll('.workflow-controls')].find(c=>c.dataset.interruptId===data.interrupt_id)
+        || document.createElement('div');
+    }
+
+    async function resumeTaskCard(card, body) {
+      const buttons = [...card.querySelectorAll("button")];
+      buttons.forEach(b => b.disabled = true);
+      const bubble = addRow("bot");
+      setBusy(true);
+      try {
+        await streamInto(bubble, () => fetch("/api/actions/resume", {
+          method: "POST", headers: {"Content-Type": "application/json"},
+          body: JSON.stringify({user_id: getUserId(), ...body})}));
+      } catch (e) {
+        bubble.textContent = "续办未完成，请重新打开会话核实最新状态。";
+        buttons.forEach(b => b.disabled = false);
+      } finally { setBusy(false); }
+    }
+
+    function renderTaskActions(bubble, data) {
+      const card = document.createElement("div");
+      card.className = "workflow-controls";
+      card.dataset.interruptId = data.interrupt_id;
+      const intro = document.createElement('p');
+      intro.className = 'workflow-note';
+      intro.textContent = '请核对下方工单，每张工单需分别确认。';
+      card.appendChild(intro);
+      for (const action of data.actions || []) {
+        const item = document.createElement('section');
+        item.className = 'ticket-confirm task-preview';
+        const title = document.createElement('div');
+        title.className = 'tc-title';
+        title.textContent = action.preview.ticket_type === '退款' ? '退款审核申请' : action.preview.ticket_type + '工单';
+        item.appendChild(title);
+        const line = document.createElement("p");
+        line.textContent = action.preview.description.replace(/^退款审核申请\s*订单号=(\d+)\s*用户原述[:：]\s*/, '订单 $1：');
+        item.appendChild(line);
+        const buttons = document.createElement('div');buttons.className='tc-btns';
+        for (const confirmed of [true, false]) {
+          const button = document.createElement("button");
+          button.className = "btn";
+          button.textContent = (confirmed ? '确认提交' : '取消') + action.preview.ticket_type + '工单';
+          button.onclick = () => resumeTaskCard(card, {conversation_id: data.conversation_id,
+            interrupt_id: data.interrupt_id, operation_id: action.operation_id, confirmed});
+          buttons.appendChild(button);
+        }
+        item.appendChild(buttons);card.appendChild(item);
+      }
+      bubble.appendChild(card);
+      messagesEl.scrollTop = messagesEl.scrollHeight;
+    }
+
+    function retireWorkflowControls() {
+      for (const card of messagesEl.querySelectorAll('.workflow-controls')) {
+        const holder=card.parentElement;card.remove();
+        if (holder && !holder.textContent.trim() && !holder.children.length) holder.parentElement.remove();
+      }
+    }
+
+    function renderWorkflowInterrupt(bubble, data) {
+      retireWorkflowControls();
+      if (data.kind==='task_actions') { renderTaskActions(bubble,data);return; }
+      const controls=document.createElement('div');controls.className='workflow-controls';
+      controls.dataset.interruptId=data.interrupt_id;bubble.appendChild(controls);
+      if (data.kind==='task_form') {
+        const continuation={conversation_id:data.conversation_id,interrupt_id:data.interrupt_id,request_id:data.request_id};
+        renderActions(controls,[{...data.form,resume:continuation}]);
+        const cancel=document.createElement('button');cancel.className='btn';cancel.textContent='取消本项，继续其他事项';
+        cancel.onclick=()=>resumeTaskCard(controls,{...continuation,confirmed:false});controls.appendChild(cancel);
+        return;
+      }
+      if (data.kind==='confirm_ticket') renderTicketConfirm(controls,data.preview || {},data);
+      else {renderOrderCards(controls,data.orders || [],order=>pickThenResume(order,data),data.selection_prompt);addCancelOrder(controls,data);}
+    }
+
+    function renderTaskEvent(data, beforeBubble) {
+      if (data.internal) return null;
+      setConversationId(data.conversation_id || getConversationId());
+      let row = messagesEl.querySelector('[data-message-id="' + Number(data.message_id) + '"]');
+      if (!row) {
+        row = addRow("bot");
+        row.dataset.messageId = data.message_id;
+        row.innerHTML = renderMarkdown(data.text);
+        if (beforeBubble) messagesEl.insertBefore(row.parentElement,beforeBubble.parentElement);
+      }
+      if (data.citations?.length && !row.dataset.citationsApplied) {
+        decorateCitations(row,data.citations);row.dataset.citationsApplied='true';
+      }
+      fetch('/api/conversations/' + getConversationId() + '/task-events/'
+        + encodeURIComponent(data.event_id) + '/ack?user_id=' + encodeURIComponent(getUserId()),
+        {method: 'POST'}).catch(() => {});
+      return row;
+    }
+
+    async function restoreTaskEvents(cid) {
+      const response = await fetch('/api/conversations/' + cid + '/task-events?user_id=' + encodeURIComponent(getUserId()));
+      if (!response.ok) return;
+      const data = await response.json();
+      let lastReply = null;
+      for (const event of data.items || []) lastReply = renderTaskEvent({...event, conversation_id: cid}) || lastReply;
+      if (data.interrupt) {
+        const bubble = lastReply || addRow('bot');
+        renderWorkflowInterrupt(bubble,data.interrupt);
+      } else retireWorkflowControls();
+    }
+
+    function addCancelOrder(bubble, data) {
+      if (!data.can_cancel) return;
+      const button = document.createElement('button');
+      button.className = 'btn'; button.textContent = '取消这次选单';
+      button.onclick = () => resumeTaskCard(bubble, {conversation_id: data.conversation_id,
+        interrupt_id: data.interrupt_id, cancelled: true});
+      bubble.appendChild(button);
+    }
+
     async function streamInto(bubble, doFetch) {
       showTyping(bubble);
-      let structured = false, textStarted = false, interrupted = false, raw = "";
+      let structured = false, textStarted = false, interrupted = false, raw = "", eventBubble = null;
       let badgesEl = null, textEl = null, citations = [], actions = [];
       function ensureStructure() {
-        if (structured) return;
+          if (structured && textEl) return;
         bubble.innerHTML = "";
         badgesEl = document.createElement("div");
         badgesEl.className = "tool-badges";
@@ -734,11 +895,26 @@
       }
       const resp = await doFetch();
       await readSSEStream(resp, {
+        task_start: () => {
+          if (textStarted || eventBubble) {
+            if (textStarted && citations.length) decorateCitations(textEl,citations);
+            if (textStarted) addFeedbackBar(bubble);
+            else if (bubble.parentElement) bubble.parentElement.remove();
+            bubble=addRow('bot');eventBubble=null;
+            structured=false;textStarted=false;raw='';badgesEl=null;textEl=null;citations=[];actions=[];
+          }
+        },
+        task_event: data => {
+          if (data.internal) return;
+          if (!structured) { bubble.innerHTML = ''; structured = true; }
+          eventBubble = renderTaskEvent(data,bubble) || eventBubble;
+        },
         delta: (delta) => {
           ensureStructure();
           if (!textStarted) { textEl.innerHTML = ""; textStarted = true; }
           raw += delta;
           textEl.innerHTML = renderMarkdown(raw);
+          if (citations.length) decorateCitations(textEl, citations);
           messagesEl.scrollTop = messagesEl.scrollHeight;
         },
         tool: (toolName) => {
@@ -751,17 +927,25 @@
           appendActivity(badgesEl, activity);
           messagesEl.scrollTop = messagesEl.scrollHeight;
         },
-        citations: (items) => { citations = items; },
+        citations: (items) => {
+          citations = items;
+          if (textStarted && textEl) decorateCitations(textEl, citations);
+        },
         actions: (items) => { actions = items; },
         interrupt: (data) => {
           interrupted = true;
+          if (textStarted && citations.length) decorateCitations(textEl, citations);
           if (!structured) { bubble.innerHTML = ""; structured = true; }
           // ch08:中断按 kind 分发——select_order 弹订单卡,confirm_ticket 弹工单预览卡
-          if (data.kind === "confirm_ticket") renderTicketConfirm(bubble, data.preview || {});
-          else renderOrderCards(bubble, data.orders || []);
+          renderWorkflowInterrupt(eventBubble || bubble,data);
         },
       });
-      if (interrupted) return;
+      if (interrupted) {
+        if (eventBubble && !textStarted && bubble.parentElement) bubble.parentElement.remove();
+        return;
+      }
+      retireWorkflowControls();
+      if (!textStarted && (eventBubble || structured && !textEl)) { bubble.parentElement.remove(); return; }
       if (!textStarted) { ensureStructure(); textEl.innerHTML = ""; textEl.textContent = "(无回复)"; }
       if (textStarted && citations.length) decorateCitations(textEl, citations);
       if (actions.length) renderActions(bubble, actions);
@@ -769,24 +953,35 @@
     }
 
     async function send(preset) {
+      if (sendBtn.disabled || !modeReady) return;
       const message = (preset ?? inputEl.value).trim();
       if (!message) return;
       inputEl.value = "";
       autoGrow();
-      addRow("user").textContent = message;
+      const userBubble = addRow("user"); userBubble.textContent = message;
       setBusy(true);
       const bubble = addRow("bot");
-      const body = JSON.stringify({ user_id: getUserId(), message, conversation_id: getConversationId(), request_id: crypto.randomUUID() });
+      const body = JSON.stringify({ user_id: getUserId(), message, conversation_id: getConversationId(), request_id: crypto.randomUUID(), multi_intent_enabled: multiIntentEnabled });
       async function attempt() {
         setBusy(true);
         bubble.classList.remove('error');
         try {
           await streamInto(bubble, async () => {
             const response = await fetch("/api/chat", {method: "POST", headers: {"Content-Type": "application/json"}, body});
-            if (!response.ok) { const data = await response.json(); throw new Error(data.detail || '请求失败'); }
+            if (!response.ok) {
+              const data = await response.json();
+              if (data.detail?.code === 'pending_task_card') {
+                const error = new Error(data.detail.message); error.pendingCard = true; throw error;
+              }
+              throw new Error(typeof data.detail === 'string' ? data.detail : '请求失败');
+            }
             return response;
           });
         } catch (err) {
+          if (err.pendingCard) {
+            inputEl.value = message; autoGrow(); userBubble.closest('.row')?.remove();
+            bubble.textContent = err.message; return;
+          }
           bubble.className = "bubble error";
           bubble.textContent = err.message || "回复失败，请查看会话记录";
           const retry = document.createElement('button'); retry.type = 'button'; retry.className = 'btn'; retry.textContent = '取回本次结果';
@@ -920,6 +1115,10 @@
       setConversationId(cid);
       messagesEl.innerHTML = "";
       try {
+        const modeResponse = await fetch('/api/conversations/' + cid + '/workflow-mode?user_id=' + encodeURIComponent(getUserId()));
+        if (!modeResponse.ok) throw new Error('无法读取会话模式，请重新选择会话或开启新对话。');
+        setWorkflowMode((await modeResponse.json()).multi_intent_enabled);
+        modeReady = true;
         const r = await fetch("/api/conversations/" + cid + "/messages");
         if (r.ok) {
           for (const m of ((await r.json()).items || [])) {
@@ -928,6 +1127,7 @@
               addRow("user").textContent = m.content;
             } else {
               const bubble = addRow("bot");
+              if (m.id) bubble.dataset.messageId = m.id;
               const badges = document.createElement("div");
               badges.className = "tool-badges";
               for (const activity of (m.activities || [])) appendActivity(badges, activity);
@@ -935,6 +1135,7 @@
               const textEl = document.createElement("div");
               textEl.className = "bubble-text";
               textEl.innerHTML = renderMarkdown(m.content);
+              if (m.citations?.length) decorateCitations(textEl, m.citations);
               bubble.appendChild(textEl);
               const hit = REPLAY_ACTIONS.find((ra) => m.content.trim() === ra.text);
               if (hit) renderActions(bubble, hit.actions);
@@ -943,7 +1144,11 @@
           }
         }
         if (r.status === 404) clearConversationId();
-      } catch (e) { /* 历史加载失败仍可继续聊 */ }
+        if (r.ok) await restoreTaskEvents(cid);
+      } catch (e) {
+        modeReady = false;
+        addRow('bot').textContent = e.message || '会话加载失败，请重新选择会话或开启新对话。';
+      }
       if (!messagesEl.children.length) renderEmptyState();
       messagesEl.scrollTop = messagesEl.scrollHeight;
       loadConversations();   // 刷新 active 高亮
@@ -964,16 +1169,25 @@
         send();
       }
     });
-    newChatBtn.addEventListener("click", () => {
+    function startNewConversation() {
       clearConversationId();          // 开新会话:丢弃当前 conversation_id(旧会话仍在侧栏可切回)
+      modeReady = true;
       renderEmptyState();
       loadConversations();            // 清 active 高亮
+      setBusy(false);
       inputEl.focus();
+    }
+    newChatBtn.addEventListener("click", startNewConversation);
+    workflowToggle.addEventListener("click", () => {
+      if (workflowToggle.disabled) return;
+      setWorkflowMode(!multiIntentEnabled);
+      startNewConversation();
     });
 
     getUserId();
     renderEmptyState();
     loadConversations();              // ch07:进页面先拉会话列表
+    if (getConversationId() != null) switchConversation(getConversationId());
     inputEl.focus();
   </script>
   <script src="/static/chat-ui.js?v=conversation-delete-1"></script>
