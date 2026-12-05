@@ -16,9 +16,48 @@ def merge_dict(a: dict | None, b: dict | None) -> dict:
 
 
 class ConversationState(TypedDict, total=False):
+    queue_contract_version: int
+    queue_review_retry: bool
+    queue_public_events: list
+    queue_orders: dict  # Selected references and current-turn order receipts; not authorization.
+    queue_start: int
+    queue_answer: str
+    simple_facts: dict
+    simple_presented: dict
+    simple_citations: list
+    simple_decision: object
+    simple_execution: bool
+    simple_tool: dict
+    simple_next: str
+    task_plan_version: int
+    planning_context: dict
+    planning_error: str
+    planning_proposals: list
+    task_context: dict
+    subflow_results: dict
+    subflow_presented: dict
+    subflow_reply_id: str
+    subflow_presentation: bool
+    task_scope: dict  # Experimental subflow: trusted task/tool/object boundary.
+    business_context: dict  # 已核验订单指代与归属明确的用户陈述；不保存操作授权
+    multi_intent_enabled: bool  # 会话固定模式；中断恢复也沿用，不随浏览器开关变化
+    task_plan: dict
+    plan_id: str
+    task_origin: str
+    active_task: str
+    task_order: str
+    task_order_cancelled: bool
+    task_events: list
+    task_decisions: dict
+    task_dispatches: int
+    task_planning_error: bool
     messages: Annotated[list[AnyMessage], add_messages]  # 跨轮历史,checkpointer 续接
     summary: str            # ch07 早期轮次滚动摘要(入口每轮从 conversations 加载)
     summary_upto_msg_id: int  # 摘要覆盖到的 MySQL 消息 id,滑窗从其后接原文
+    conversation_memory: dict  # 本轮固定来源快照，不能赋予业务操作权限
+    memory_segments: list      # 带来源区间的背景摘要
+    memory_error: str          # 来源/预算失败，禁止带不完整材料继续操作
+    current_message_id: int    # 本轮用户消息水位，续跑前检查是否已被新消息取代
     user_id: str
     conversation_id: int
     intent: str            # 九类之一(ch08 增「人工」)
@@ -26,11 +65,12 @@ class ConversationState(TypedDict, total=False):
     intent_confidence: float  # 意图 JSON 的 confidence(0-1)
     order_id: str          # refund_flow:抽到/点选回填的订单号
     order_data: dict       # refund_flow:query_order 查到的订单数据
+    fresh_business_evidence: dict  # current-message-scoped read-only business query metadata
     route: str             # knowledge | business | complaint | chitchat
     evidence: str          # 知识路编号证据文本
     citations: list        # 引用 chunk(前端可点)
     evidence_strong: bool  # 生成前证据闸信号
-    evidence_confidence: float  # 相关性粗筛:候选最高重排分(0-1)
+    evidence_confidence: float  # ch09 正式置信度闸:四信号加权总分(0-1)
     fallback_source: str        # ch09 兜底落池 source:retrieval_low_conf | self_check
     retrieved_snapshot: list    # ch09 召回快照(Top3 原文+得分):走了检索就有,落池/👎回捞共用
     answer: str            # 确定性节点产出的答复(agent 答复走流式,不落此字段)

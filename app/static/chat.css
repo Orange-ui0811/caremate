@@ -45,6 +45,12 @@ body.mh-chat { display: flex; flex-direction: column; align-items: center; min-h
 .dot-online { width: 6px; height: 6px; border-radius: 50%; background: var(--online); }
 #new-chat, .history-toggle { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 44px; padding: 8px 14px; border: 1px solid var(--control-border); border-radius: var(--r-pill); background: var(--surface); color: var(--text-body); font-size: 12px; cursor: pointer; transition: background .16s, transform .16s var(--ease-out-quart); }
 #new-chat:hover { background: var(--bg); }
+#workflow-toggle { display: inline-flex; align-items: center; gap: 8px; min-height: 44px; padding: 6px 10px; border: 1px solid var(--control-border); border-radius: var(--r-pill); background: var(--surface); color: var(--text-body); font: inherit; font-size: 12px; white-space: nowrap; cursor: pointer; }
+#workflow-toggle:disabled { opacity: .45; cursor: default; }
+.workflow-track { display: inline-flex; align-items: center; width: 30px; height: 18px; padding: 2px; border-radius: 12px; background: var(--track); }
+.workflow-track::after { content: ''; width: 14px; height: 14px; border-radius: 50%; background: white; box-shadow: 0 1px 3px #0002; transition: transform .15s; }
+#workflow-toggle[aria-checked=true] .workflow-track { background: var(--accent); }
+#workflow-toggle[aria-checked=true] .workflow-track::after { transform: translateX(12px); }
 #new-chat:active { transform: scale(.97); }
 .history-toggle { display: none; width: 44px; padding: 10px; border: 0; }
 .history-toggle svg { width: 20px; height: 20px; }
@@ -143,6 +149,14 @@ body.mh-chat { display: flex; flex-direction: column; align-items: center; min-h
 .ticket-confirm .tc-label { color: var(--text-2); flex: none; }
 .ticket-confirm .tc-btns { display: flex; gap: 8px; margin-top: 16px; }
 .ticket-confirm.decided { opacity: .7; }
+.workflow-note { color: var(--text-2); font-size: 13px; margin: 4px 0 12px; }
+.task-preview { margin-top: 10px; }
+.task-preview p { white-space: pre-wrap; overflow-wrap: anywhere; margin: 0; }
+.workflow-controls { margin-top: 14px; }
+.workflow-controls .tc-btns { flex-wrap: wrap; }
+.workflow-controls .btn { font: inherit; font-size: 13px; padding: 8px 12px; border: 1px solid var(--hairline); border-radius: 10px; background: var(--surface); color: var(--text); cursor: pointer; }
+.task-preview .btn:first-child { background: var(--accent); border-color: var(--accent); color: white; }
+.workflow-controls .btn:disabled { opacity: .5; cursor: default; }
 .main > footer { padding: 12px 28px 20px; background: var(--surface); }
 .composer { display: flex; align-items: flex-end; gap: 10px; padding: 8px 8px 8px 18px; border: 1px solid var(--control-border); border-radius: var(--r-panel); background: var(--surface); box-shadow: var(--sh-card); transition: border-color .2s; }
 .composer:focus-within { border-color: var(--accent); }
@@ -170,7 +184,11 @@ body.mh-chat { display: flex; flex-direction: column; align-items: center; min-h
   .history-toggle { display: inline-flex; }
   .main > header { padding: 12px 16px; min-height: 72px; gap: 8px; }
   .avatar.lg { display: none; }
+  .head-meta { min-width: 0; }
+  .head-meta .name { font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 110px; }
+  #new-chat { white-space: nowrap; }
   #new-chat { padding: 8px 12px; font-size: 11px; }
+  #workflow-toggle { font-size: 11px; padding: 6px; gap: 5px; }
   #messages { padding: 24px 16px 12px; gap: 20px; }
   .empty { padding: 16px 0; }
   .empty .mascot { width: 48px; height: 48px; padding: 12px; margin-bottom: 16px; }

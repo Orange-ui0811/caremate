@@ -100,6 +100,6 @@ CONTEXT_LEGACY_RECALL_MODE=all_visible_neighbors
 | 材料 | 对应版本与内容 |
 | --- | --- |
 | 仓库 `app/` | 已公开的基础上下文源码，包含历史恢复、窗口、摘要与指代消解 |
-| 本页与[回查摘录](code-excerpts/context-recall.md) | 2026-10-28 开发运行版本的算法与节点接入；完整新回查依赖及应用接线尚未同步到 `app/` |
+| 本页与[回查摘录](code-excerpts/context-recall.md) | 2026-10-28 开发验证材料；[历史回查](../../app/core/history_recall.py)与[运行接线](../../app/graph/nodes.py)已纳入应用源码。历史实验仍按其冻结版本统计 |
 | [评估报告](../evaluation/context/README.md) | 冻结条件下的四方法结果、用量与场景统计 |
 | [问题目录](../evaluation/context/questions.json) | 合成样本的目的、长度、三次问题与预设金标；完整预置历史和逐次输出保存在实验归档 |

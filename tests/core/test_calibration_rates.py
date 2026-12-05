@@ -5,6 +5,7 @@ from httpx import ASGITransport, AsyncClient
 import pytest
 
 from app.api import observability as obs
+from app.core.confidence import SCORING_METHOD
 
 
 @pytest.mark.parametrize("threshold,expected", [
@@ -33,7 +34,8 @@ def test_empty_or_invalid_scores_do_not_invent_rates():
 
 async def test_overview_uses_newly_saved_threshold_not_recommendation(tmp_path, monkeypatch):
     path = tmp_path / "calibration.json"
-    path.write_text(json.dumps({"scores": {"answerable": [.4, .9], "absent": [.1, .4]},
+    path.write_text(json.dumps({"meta": {"scoring_method": SCORING_METHOD},
+                               "scores": {"answerable": [.4, .9], "absent": [.1, .4]},
                                "recommended": {"threshold": .5}}), encoding="utf-8")
     monkeypatch.setattr(obs, "CALIB", path)
     async def trend():

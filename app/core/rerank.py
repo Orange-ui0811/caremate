@@ -5,6 +5,7 @@ from urllib.parse import urlsplit
 import httpx
 
 from app.config import settings
+from app.core.model_pool import model_call
 
 _VERSION_SEG = re.compile(r"/v\d+$")
 
@@ -59,6 +60,7 @@ async def _post(url, json, headers, timeout):
     return last
 
 
+@model_call("retrieval_rerank")
 async def rerank(query: str, docs: list[str], top_n: int | None = None) -> list[tuple[int, float]]:
     """直连上游 /rerank 调 bge-reranker-v2-m3。返回 [(原始索引, 相关分)] 按分降序,截断 top_n。
 

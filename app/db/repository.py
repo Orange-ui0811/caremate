@@ -87,6 +87,16 @@ async def list_messages(conversation_id: int) -> list[Message]:
 
 
 async def create_ticket(conversation_id: int, description: str, ticket_type: str) -> str:
+    from app.core import workflow_mode
+    if workflow_mode.enabled():
+        from app.db.workflow import operation_context, submit
+        context = operation_context.get()
+        if context is None:
+            raise ValueError("写入缺少稳定操作标识，请重新确认")
+        uid, operation_id = context
+        result = await submit(conversation_id, uid, operation_id,
+                              {"description": description, "ticket_type": ticket_type}, confirmed=True)
+        return result["ticket_no"]
     ticket_no = _gen_ticket_no()
     async with db.async_session() as s:
         s.add(
@@ -128,7 +138,8 @@ async def list_dialog_messages(conversation_id: int) -> list[Message]:
                    Message.role.in_(("user", "assistant")))
             .order_by(Message.id)
         )
-        return list(result.scalars())
+        return [row for row in result.scalars() if not (row.role == 'assistant' and
+                any(a.get('kind') == 'internal_task_summary' for a in (row.activities or [])))]
 
 
 async def list_conversations(user_id: str, limit: int = 50) -> list[dict]:
@@ -155,14 +166,19 @@ async def list_conversations(user_id: str, limit: int = 50) -> list[dict]:
         return out
 
 
-async def update_conversation_summary(conversation_id: int, summary: str, upto_msg_id: int) -> None:
-    """摘要成功后原子更新两字段(一起写,不会出现摘要新边界旧)。"""
+async def update_conversation_summary(conversation_id: int, summary: str, upto_msg_id: int,
+                                      *, expected_upto_msg_id: int | None = None) -> bool:
+    """Monotonic, optional compare-and-swap; a late job cannot overwrite newer history."""
     async with db.async_session() as s:
-        conv = await s.get(Conversation, conversation_id)
-        if conv is not None:
-            conv.summary = summary
-            conv.summary_upto_msg_id = upto_msg_id
-            await s.commit()
+        current = func.coalesce(Conversation.summary_upto_msg_id, 0)
+        query = update(Conversation).where(Conversation.id == conversation_id,
+                                          Conversation.deleted_at.is_(None),
+                                          current < upto_msg_id)
+        if expected_upto_msg_id is not None:
+            query = query.where(current == expected_upto_msg_id)
+        changed = await s.execute(query.values(summary=summary, summary_upto_msg_id=upto_msg_id))
+        await s.commit()
+        return changed.rowcount == 1
 
 
 # ---- ch03 知识库 chunk / 暂存表 ----

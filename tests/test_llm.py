@@ -1,5 +1,45 @@
+import pytest
+
 from app.config import settings
 from app.core.llm import _thinking_kwargs, get_chat_model
+
+
+@pytest.fixture(autouse=True)
+def default_protocol(monkeypatch):
+    # Protocol tests must not inherit a developer's live provider selection.
+    monkeypatch.setattr(settings, "chat_base_url", "https://api.siliconflow.cn/v1")
+
+
+@pytest.mark.parametrize("host", ["ai.gitee.com", "api.moark.com"])
+@pytest.mark.parametrize("mode,enabled", [("disabled", False), ("enabled", True), ("adaptive", True)])
+def test_gitee_deepseek_v4_uses_template_thinking(monkeypatch, host, mode, enabled):
+    monkeypatch.setattr(settings, "chat_base_url", f"https://{host}/v1")
+    monkeypatch.setattr(settings, "chat_model", "DeepSeek-V4-Flash")
+    monkeypatch.setattr(settings, "chat_thinking", mode)
+    monkeypatch.setattr(settings, "chat_reasoning_split", "")
+    monkeypatch.setattr(settings, "chat_reasoning_effort", "")
+    assert _thinking_kwargs() == {"extra_body": {"chat_template_kwargs": {"thinking": enabled}}}
+
+
+def test_template_protocol_respects_explicit_model_override(monkeypatch):
+    monkeypatch.setattr(settings, "chat_base_url", "https://ai.gitee.com/v1")
+    monkeypatch.setattr(settings, "chat_model", "other-model")
+    monkeypatch.setattr(settings, "chat_thinking", "disabled")
+    monkeypatch.setattr(settings, "chat_reasoning_split", "")
+    monkeypatch.setattr(settings, "chat_reasoning_effort", "")
+    assert "chat_template_kwargs" in _thinking_kwargs(model="deepseek-ai/DeepSeek-V4-Flash")["extra_body"]
+    monkeypatch.setattr(settings, "chat_model", "DeepSeek-V4-Flash")
+    assert _thinking_kwargs(model="other-model") == {"extra_body": {"thinking": {"type": "disabled"}}}
+
+
+@pytest.mark.parametrize("url", ["https://api.deepseek.com/v1", "https://ai.gitee.com.example.org/v1"])
+def test_other_hosts_keep_native_thinking_protocol(monkeypatch, url):
+    monkeypatch.setattr(settings, "chat_base_url", url)
+    monkeypatch.setattr(settings, "chat_model", "DeepSeek-V4-Flash")
+    monkeypatch.setattr(settings, "chat_thinking", "disabled")
+    monkeypatch.setattr(settings, "chat_reasoning_split", "")
+    monkeypatch.setattr(settings, "chat_reasoning_effort", "")
+    assert _thinking_kwargs() == {"extra_body": {"thinking": {"type": "disabled"}}}
 
 
 def test_factory_points_to_chat_upstream():

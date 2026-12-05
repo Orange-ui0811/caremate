@@ -5,6 +5,8 @@ from pydantic import BaseModel, Field
 from app.core import llm
 from app.core.llm import get_chat_model
 from app.core.prompts import SELF_CHECK_PROMPT
+from app.core.model_pool import model_call
+from app.core.context_runtime import ContextInputLimit
 
 logger = logging.getLogger(__name__)
 
@@ -18,6 +20,7 @@ def _chain():
     return SELF_CHECK_PROMPT | llm.structured(_Check)
 
 
+@model_call("evidence_check")
 async def check_sufficient(query: str, evidence_texts: list[str]) -> dict:
     """生成前证据充分性自评。扁平字段 useful/reason(避开 glm-5.2 嵌套数组 502)。
 
@@ -28,6 +31,8 @@ async def check_sufficient(query: str, evidence_texts: list[str]) -> dict:
     evidence = "\n".join(f"[{i+1}] {t}" for i, t in enumerate(evidence_texts)) or "(无证据)"
     try:
         r: _Check = await _chain().ainvoke({"query": query, "evidence": evidence})
+    except ContextInputLimit:
+        raise
     except Exception:
         logger.warning("证据自评失败,按证据不足处理 query=%r", query, exc_info=True)
         return {"useful": False, "reason": "证据自评失败"}

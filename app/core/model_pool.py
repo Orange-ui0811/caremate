@@ -7,8 +7,9 @@ Only explicitly identified, completed chat requests are replayed.
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from functools import lru_cache
+from functools import lru_cache, wraps
 import hashlib
+import inspect
 import json
 import os
 from pathlib import Path
@@ -26,16 +27,59 @@ from app.config import settings
 
 PRIORITY = ContextVar("model_pool_priority", default="foreground")
 REQUEST_ID = ContextVar("model_pool_request_id", default="")
+PURPOSE = ContextVar("model_pool_purpose", default="")
+PURPOSE_LABELS = {
+    "coreference": "指代消解",
+    "intent_classification": "意图识别",
+    "query_rewrite": "检索改写与同义扩展",
+    "query_expansion": "多路查询扩写",
+    "evidence_check": "证据充分性校验",
+    "answer_generation": "客服回答与工具决策",
+    "conversation_summary": "会话摘要维护",
+    "retrieval_embedding": "检索问题向量化",
+    "knowledge_embedding": "知识入库向量化",
+    "retrieval_rerank": "知识检索重排",
+    "question_normalization": "待审问题标准化与归并",
+    "ticket_extraction": "售后信息提取",
+    "dashboard_insight": "管理看板解读",
+    "chat_other": "其他模型调用",
+    "embedding": "文本向量化",
+    "rerank": "检索重排",
+}
 
 
 @contextmanager
-def call_context(request_id="", priority="foreground"):
-    a, b = REQUEST_ID.set(request_id), PRIORITY.set(priority)
+def call_context(request_id=None, priority=None, *, purpose=None):
+    # Inner business stages inherit the turn ID and scheduling priority.
+    # Only explicitly supplied fields override the outer task's context.
+    if purpose is not None and purpose not in PURPOSE_LABELS:
+        raise ValueError("unknown model call purpose")
+    tokens = [(var, var.set(value)) for var, value in (
+        (REQUEST_ID, request_id), (PRIORITY, priority), (PURPOSE, purpose)) if value is not None]
     try:
         yield
     finally:
-        REQUEST_ID.reset(a)
-        PRIORITY.reset(b)
+        for var, token in reversed(tokens):
+            var.reset(token)
+
+
+def model_call(purpose):
+    """Label the invocation, not model construction; safe across async tasks."""
+    if purpose not in PURPOSE_LABELS:
+        raise ValueError("unknown model call purpose")
+    def decorate(fn):
+        if inspect.iscoroutinefunction(fn):
+            @wraps(fn)
+            async def asynchronous(*args, **kwargs):
+                with call_context(purpose=purpose):
+                    return await fn(*args, **kwargs)
+            return asynchronous
+        @wraps(fn)
+        def synchronous(*args, **kwargs):
+            with call_context(purpose=purpose):
+                return fn(*args, **kwargs)
+        return synchronous
+    return decorate
 
 
 class PoolBusy(RuntimeError):
@@ -108,6 +152,9 @@ class Store:
             c.execute("PRAGMA journal_mode=WAL")
             c.executescript("""
             CREATE TABLE IF NOT EXISTS policy (id INTEGER PRIMARY KEY, data TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS channel_circuits (
+              base_url TEXT, channel TEXT, model TEXT, expires REAL,
+              PRIMARY KEY(base_url,channel,model));
             CREATE TABLE IF NOT EXISTS leases (
               id TEXT PRIMARY KEY, resource TEXT, priority TEXT, expires REAL,
               request_id TEXT, channel TEXT, model TEXT);
@@ -121,6 +168,8 @@ class Store:
               outcome TEXT, http_status INTEGER);
             CREATE INDEX IF NOT EXISTS attempts_started ON attempts(started);
             CREATE INDEX IF NOT EXISTS attempts_finished ON attempts(finished);
+            CREATE TABLE IF NOT EXISTS attempt_purposes (
+              attempt_id TEXT PRIMARY KEY, purpose TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS replay (
               id TEXT PRIMARY KEY, digest TEXT, status TEXT, response TEXT, expires REAL);
             CREATE TABLE IF NOT EXISTS turn_locks (id INTEGER PRIMARY KEY, owner TEXT, expires REAL);
@@ -238,6 +287,7 @@ class Store:
         c.execute("UPDATE attempts SET outcome='EXPIRED',finished=? WHERE outcome='RUNNING' AND id IN (SELECT id FROM leases WHERE expires<=?)", (now, now))
         c.execute("DELETE FROM leases WHERE expires<=?", (now,))
         c.execute("DELETE FROM waiters WHERE expires<=?", (now,))
+        c.execute("DELETE FROM attempt_purposes WHERE attempt_id IN (SELECT id FROM attempts WHERE finished<?)", (now - 7 * 86400,))
         c.execute("DELETE FROM attempts WHERE finished<?", (now - 7 * 86400,))
         c.execute("DELETE FROM replay WHERE expires<? AND status!='RUNNING'", (now,))
 
@@ -268,14 +318,22 @@ class Store:
                 if background >= policy.background_limit or running >= policy.global_limit - 1:
                     return None
             candidates = []
+            healthy_route = False
             for spec in choices:
                 fp = spec.fingerprint
                 c.execute("INSERT OR IGNORE INTO slots(resource) VALUES(?)", (fp,))
                 state = c.execute("SELECT * FROM slots WHERE resource=?", (fp,)).fetchone()
+                circuit = c.execute("SELECT expires FROM channel_circuits WHERE base_url=? AND channel=? AND model=?",
+                                    (spec.base_url.rstrip('/').lower(), channel, spec.model or model)).fetchone()
+                if state["disabled"] or state["invalid"] or circuit and circuit[0] > now:
+                    continue
+                healthy_route = True
                 active = c.execute("SELECT COUNT(*) FROM leases WHERE resource=?", (fp,)).fetchone()[0]
                 if not state["disabled"] and not state["invalid"] and state["cooldown"] <= now and active < policy.key_limit:
                     candidates.append((spec.fallback, active, state["last_used"], fp, spec))
             if not candidates:
+                if not healthy_route:
+                    raise PoolBusy("没有可用的模型通道，请稍后重试")
                 return None
             spec = min(candidates, key=lambda r: r[:4])[-1]
             fp = spec.fingerprint
@@ -284,6 +342,7 @@ class Store:
             c.execute("UPDATE slots SET last_used=? WHERE resource=?", (now, fp))
             c.execute("DELETE FROM waiters WHERE id=?", (token,))
             c.execute("INSERT INTO attempts VALUES(?,?,?,?,?,?,?,?,?,?,?,?)", (token, request_id, fp, channel, spec.model, priority, attempt, now, None, (now-queued_at)*1000, "RUNNING", None))
+            c.execute("INSERT INTO attempt_purposes VALUES(?,?)", (token, call_purpose(channel)))
             return spec
 
     def finish(self, token, outcome, status=None):
@@ -297,10 +356,18 @@ class Store:
             c.execute("INSERT OR IGNORE INTO attempts VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
                       (token, trace, None, channel, model, priority, attempt, queued_at, now,
                        (now-queued_at)*1000, "REJECTED", 503))
+            c.execute("INSERT OR IGNORE INTO attempt_purposes VALUES(?,?)", (token, call_purpose(channel)))
 
     def mark(self, resource, *, invalid=False, cooldown=0):
         with self.transaction() as c:
             c.execute("UPDATE slots SET invalid=MAX(invalid,?),cooldown=MAX(cooldown,?) WHERE resource=?", (int(invalid), time.time()+cooldown, resource))
+
+    def mark_channel(self, provider, channel, model, cooldown=30):
+        """Provider channel failures do not revoke credentials used by other models."""
+        with self.transaction() as c:
+            c.execute("INSERT INTO channel_circuits VALUES(?,?,?,?) ON CONFLICT(base_url,channel,model) "
+                      "DO UPDATE SET expires=MAX(expires,excluded.expires)",
+                      (provider.base_url.rstrip('/').lower(), channel, provider.model or model, time.time()+cooldown))
 
     def control(self, resource, disabled=False):
         with self.transaction() as c:
@@ -314,7 +381,10 @@ class Store:
                 "running": [dict(r) for r in c.execute("SELECT * FROM leases ORDER BY expires")],
                 "waiting": c.execute("SELECT COUNT(*) FROM waiters").fetchone()[0],
                 "slots": [dict(r) for r in c.execute("SELECT * FROM slots ORDER BY resource")],
-                "recent_calls": [dict(r) for r in c.execute("SELECT * FROM attempts ORDER BY started DESC LIMIT 100")],
+                "channel_circuits": [dict(r) for r in c.execute("SELECT * FROM channel_circuits WHERE expires>?", (time.time(),))],
+                "recent_calls": [dict(r) for r in c.execute(
+                    "SELECT a.*,COALESCE(p.purpose,'') AS purpose FROM attempts a "
+                    "LEFT JOIN attempt_purposes p ON p.attempt_id=a.id ORDER BY a.started DESC LIMIT 100")],
                 "replay_counts": {r[0]: r[1] for r in c.execute("SELECT status,COUNT(*) FROM replay GROUP BY status")},
             }
 
@@ -371,3 +441,7 @@ def priority():
 
 def request_id():
     return REQUEST_ID.get() or uuid.uuid4().hex
+
+
+def call_purpose(channel="chat"):
+    return PURPOSE.get() or {"chat": "chat_other", "embed": "embedding", "rerank": "rerank"}.get(channel, "chat_other")

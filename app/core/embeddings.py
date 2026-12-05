@@ -1,6 +1,7 @@
 from openai import AsyncOpenAI
 
 from app.config import settings
+from app.core.model_pool import model_call
 
 _CLIENT: AsyncOpenAI | None = None
 
@@ -22,10 +23,16 @@ def _client() -> AsyncOpenAI:
     return _CLIENT
 
 
-async def embed_texts(texts: list[str]) -> list[list[float]]:
+async def _embed(texts: list[str]) -> list[list[float]]:
     resp = await _client().embeddings.create(model=settings.embed_model, input=texts)
     return [d.embedding for d in resp.data]
 
 
+@model_call("knowledge_embedding")
+async def embed_texts(texts: list[str]) -> list[list[float]]:
+    return await _embed(texts)
+
+
+@model_call("retrieval_embedding")
 async def embed_query(text: str) -> list[float]:
-    return (await embed_texts([text]))[0]
+    return (await _embed([text]))[0]
